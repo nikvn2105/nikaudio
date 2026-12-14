@@ -177,6 +177,80 @@ struct AudioCoreTests {
               "30 min at \(ppm) ppm: \(result.underruns) underruns, \(result.trimmedFrames) trimmed frames")
     }
 
+    static func makeTonePacket(amplitude: Int16 = 16384) -> Data {
+        var data = Data(capacity: 480)
+        var le = amplitude.littleEndian
+        for _ in 0..<240 {
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    static func testHighLatencyAndPLC() {
+        let ring = AudioRingBuffer()
+        ring.setTargetMs(120)
+        let left = UnsafeMutablePointer<Float>.allocate(capacity: 240)
+        let right = UnsafeMutablePointer<Float>.allocate(capacity: 240)
+        defer { left.deallocate(); right.deallocate() }
+
+        let tone = makeTonePacket(amplitude: 16384)
+        for _ in 0..<48 { ring.pushPCM16(tone, isUSB: false) }
+        check(ring.diagnostics().targetMs == 120, "120 ms high-latency target was not applied")
+
+        ring.pull(left: left, right: right, frameCount: 240)
+        let beforePLC = ring.diagnostics().bufferMs
+        ring.concealPacketLoss(frames: 120)
+        let afterPLC = ring.diagnostics().bufferMs
+        check(afterPLC > beforePLC, "Packet loss concealment did not preserve buffer depth")
+
+        // Verify all output samples stay finite and free of NaN/Inf.
+        for _ in 0..<4 {
+            ring.pull(left: left, right: right, frameCount: 240)
+            for i in 0..<240 {
+                check(left[i].isFinite && right[i].isFinite, "Non-finite audio sample produced")
+            }
+        }
+    }
+
+    static func testSmoothOverrunCrossfade() {
+        let ring = AudioRingBuffer()
+        let left = UnsafeMutablePointer<Float>.allocate(capacity: 240)
+        let right = UnsafeMutablePointer<Float>.allocate(capacity: 240)
+        defer { left.deallocate(); right.deallocate() }
+
+        let tone = makeTonePacket(amplitude: 16384)
+        for _ in 0..<12 { ring.pushPCM16(tone, isUSB: false) }
+        // Advance past initial fade-in so lastL/lastR are near +0.5.
+        for _ in 0..<2 { ring.pull(left: left, right: right, frameCount: 240) }
+        check(left[239] > 0.4, "Steady-state tone did not reach expected level")
+
+        // Force a large burst exceeding maxFrames to trigger overrun trim + crossfade.
+        for _ in 0..<40 { ring.pushPCM16(tone, isUSB: false) }
+        check(ring.diagnostics().trimmedFrames > 0, "Expected overrun trim on extreme burst")
+        ring.pull(left: left, right: right, frameCount: 240)
+        // Crossfade from lastL (~0.5) to tone (~0.5) must never dip near 0.0 silence.
+        for i in 0..<240 {
+            check(left[i] > 0.35 && right[i] > 0.35, "Overrun trim snapped output toward silence")
+        }
+    }
+
+    static func testHighLatencyReorderWindow() {
+        var reorder = AudioPacketReorder(maxAhead: AudioPacketReorder.maxAhead(forTargetMs: 60))
+        func audio(_ seq: UInt32) -> AudioPacketReorder.Packet {
+            .init(seq: seq, payload: packet, isUSB: false, captureResumed: false)
+        }
+        check(reorder.hold(audio(106), after: 100), "High-latency reorder window rejected packet 6 ahead")
+        check(!reorder.hold(audio(108), after: 100), "High-latency reorder window accepted packet beyond limit")
+
+        let key = SymmetricKey(data: Data(repeating: 7, count: 32))
+        var session = LANSession(challenge: Data(), nonce: Data(), expiresAt: 25,
+                                 key: key, lastAudioSeq: nil, lastHeartbeatSeq: nil)
+        check(session.accept(seq: 100, heartbeat: false, maxAhead: 6), "Initial seq failed")
+        check(session.accept(seq: 106, heartbeat: false, maxAhead: 6), "Jump ahead failed")
+        check(session.accept(seq: 101, heartbeat: false, maxAhead: 6), "Late packet within 6-packet window rejected")
+        check(!session.accept(seq: 101, heartbeat: false, maxAhead: 6), "Duplicate late packet accepted")
+    }
+
     static func main() {
         testUnderruns()
         testShortCapturePauses()
@@ -186,6 +260,9 @@ struct AudioCoreTests {
         testSessions()
         testDrift(ppm: -200)
         testDrift(ppm: 200)
-        print("Swift underrun, adaptive-buffer, session and 30-minute drift tests passed.")
+        testHighLatencyAndPLC()
+        testSmoothOverrunCrossfade()
+        testHighLatencyReorderWindow()
+        print("Swift underrun, adaptive-buffer, PLC, crossfade, high-latency reorder, session and 30-minute drift tests passed.")
     }
 }

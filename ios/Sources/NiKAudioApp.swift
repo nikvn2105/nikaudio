@@ -35,8 +35,15 @@ final class AudioReceiver: NSObject, ObservableObject {
             guard targetBufferMs != oldValue else { return }
             ringBuffer.setTargetMs(targetBufferMs)
             UserDefaults.standard.set(targetBufferMs, forKey: Self.targetBufferKey)
-            let allowReorder = targetBufferMs >= 30
-            netQueue.async { [weak self] in self?.allowReorder = allowReorder }
+            let allowReorder = targetBufferMs >= 25
+            let maxAhead = AudioPacketReorder.maxAhead(forTargetMs: targetBufferMs)
+            let waitMs = AudioPacketReorder.waitMs(forTargetMs: targetBufferMs)
+            netQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.allowReorder = allowReorder
+                self.reorder.maxAhead = maxAhead
+                self.reorderWaitMs = waitMs
+            }
         }
     }
     @Published var statusMessage: String = "Nhấn Bắt đầu để lắng nghe âm thanh từ PC"
@@ -80,6 +87,7 @@ final class AudioReceiver: NSObject, ObservableObject {
     private var lastSeq: UInt32 = 0
     private var acceptedSequences: UInt64 = 0
     private var allowReorder = false
+    private var reorderWaitMs = AudioPacketReorder.waitMs
     private var reorder = AudioPacketReorder()
     private var reorderWork: DispatchWorkItem?
     private var lastTelemetryTime: TimeInterval = 0
@@ -138,7 +146,9 @@ final class AudioReceiver: NSObject, ObservableObject {
         audioInterrupted = false
         needsAudioRecovery = false
         let key = try? LANPairing.key()
-        let allowReorder = targetBufferMs >= 30
+        let allowReorder = targetBufferMs >= 25
+        let maxAhead = AudioPacketReorder.maxAhead(forTargetMs: targetBufferMs)
+        let waitMs = AudioPacketReorder.waitMs(forTargetMs: targetBufferMs)
         ringBuffer.setTargetMs(targetBufferMs)
         ringBuffer.reset()
 
@@ -146,6 +156,8 @@ final class AudioReceiver: NSObject, ObservableObject {
             guard let self = self else { return }
             self.hasSeq = false
             self.allowReorder = allowReorder
+            self.reorder.maxAhead = maxAhead
+            self.reorderWaitMs = waitMs
             self.droppedCounter = 0
             self.packetCounter = 0
             self.lastPacketTime = 0
@@ -237,7 +249,8 @@ final class AudioReceiver: NSObject, ObservableObject {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .default, options: [])
         try session.setPreferredSampleRate(48000.0)
-        try session.setPreferredIOBufferDuration(0.005)
+        let ioDuration = targetBufferMs >= 40 ? 0.010 : 0.005
+        try session.setPreferredIOBufferDuration(ioDuration)
         try session.setActive(true)
 
         let newEngine = AVAudioEngine()
@@ -508,26 +521,33 @@ final class AudioReceiver: NSObject, ObservableObject {
     }
 
     private func parseTCPStream(_ buffer: inout Data) {
-        while buffer.count >= 12 {
-            if buffer[buffer.startIndex] == 0x4E,
-               buffer[buffer.startIndex + 1] == 0x49,
-               buffer[buffer.startIndex + 2] == 0x4B,
-               buffer[buffer.startIndex + 3] == 0x41 {
-                let seq = buffer.readUInt32LE(at: 4)
-                let payloadLen = Int(buffer.readUInt16LE(at: 8))
-                let flags = buffer.readUInt16LE(at: 10)
+        var offset = buffer.startIndex
+        let end = buffer.endIndex
+        while end - offset >= 12 {
+            if buffer[offset] == 0x4E,
+               buffer[offset + 1] == 0x49,
+               buffer[offset + 2] == 0x4B,
+               buffer[offset + 3] == 0x41 {
+                let rel = offset - buffer.startIndex
+                let seq = buffer.readUInt32LE(at: rel + 4)
+                let payloadLen = Int(buffer.readUInt16LE(at: rel + 8))
+                let flags = buffer.readUInt16LE(at: rel + 10)
                 if !isValidPacket(payloadLen: payloadLen, flags: flags) {
-                    buffer.removeFirst(4)
+                    offset += 4
                     continue
                 }
                 let totalLen = 12 + payloadLen
-                if buffer.count < totalLen { return }
-                let payload = buffer.subdata(in: (buffer.startIndex + 12)..<(buffer.startIndex + totalLen))
-                buffer.removeFirst(totalLen)
+                if end - offset < totalLen { break }
+                let payload = buffer.subdata(in: (offset + 12)..<(offset + totalLen))
+                offset += totalLen
                 self.ingestPacket(seq: seq, payload: payload, isUSB: true, captureResumed: flags == 2)
             } else {
-                buffer.removeFirst(1)
+                offset += 1
             }
+        }
+        let consumed = offset - buffer.startIndex
+        if consumed > 0 {
+            buffer.removeFirst(consumed)
         }
     }
 
@@ -567,11 +587,17 @@ final class AudioReceiver: NSObject, ObservableObject {
         ((flags == 0 || flags == 2) && payloadLen == 480) || (flags == 1 && payloadLen == 0)
     }
 
+    private func hasMagic(_ data: Data, _ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> Bool {
+        guard data.count >= 4 else { return false }
+        let s = data.startIndex
+        return data[s] == b0 && data[s + 1] == b1 && data[s + 2] == b2 && data[s + 3] == b3
+    }
+
     private func handleLANDatagram(_ data: Data, connection: NWConnection) {
         guard let key = lanKey else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if data.count == 4 + LANPairing.nonceSize + LANPairing.tagSize,
-           data.prefix(4) == Data("NIKD".utf8) {
+           hasMagic(data, 0x4E, 0x49, 0x4B, 0x44) {
             let signed = data.dropLast(LANPairing.tagSize)
             let tag = data.suffix(LANPairing.tagSize)
             guard HMAC<SHA256>.isValidAuthenticationCode(tag, authenticating: signed, using: key) else { return }
@@ -594,7 +620,7 @@ final class AudioReceiver: NSObject, ObservableObject {
 
         let prefixSize = 12 + LANPairing.nonceSize
         guard data.count >= prefixSize + LANPairing.cipherTagSize,
-              data.prefix(4) == Data("NIKA".utf8) else { return }
+              hasMagic(data, 0x4E, 0x49, 0x4B, 0x41) else { return }
         let payloadLen = Int(data.readUInt16LE(at: 8))
         let flags = data.readUInt16LE(at: 10)
         guard isValidPacket(payloadLen: payloadLen, flags: flags),
@@ -605,7 +631,7 @@ final class AudioReceiver: NSObject, ObservableObject {
         let seq = data.readUInt32LE(at: 4)
         guard let payload = session.decrypt(data, prefixSize: prefixSize, payloadLength: payloadLen,
                                             flags: flags) else { return }
-        guard session.accept(seq: seq, heartbeat: flags == 1) else {
+        guard session.accept(seq: seq, heartbeat: flags == 1, maxAhead: reorder.maxAhead) else {
             if flags != 1 { recordLatePacket(seq: seq) }
             return
         }
@@ -641,7 +667,7 @@ final class AudioReceiver: NSObject, ObservableObject {
                     self?.drainReorder(flush: true, now: ProcessInfo.processInfo.systemUptime)
                 }
                 reorderWork = work
-                netQueue.asyncAfter(deadline: .now() + .milliseconds(AudioPacketReorder.waitMs), execute: work)
+                netQueue.asyncAfter(deadline: .now() + .milliseconds(reorderWaitMs), execute: work)
             }
             return
         }
@@ -667,7 +693,8 @@ final class AudioReceiver: NSObject, ObservableObject {
     private func clearReorder() {
         reorderWork?.cancel()
         reorderWork = nil
-        reorder = AudioPacketReorder()
+        let maxAhead = reorder.maxAhead
+        reorder = AudioPacketReorder(maxAhead: maxAhead)
     }
 
     private func commitAudio(_ packet: AudioPacketReorder.Packet, now: TimeInterval) {
@@ -682,6 +709,9 @@ final class AudioReceiver: NSObject, ObservableObject {
             }
             acceptedSequences = delta < 64 ? (acceptedSequences << delta) | 1 : 1
             if delta < 1000 { droppedCounter += Int(delta - 1) }
+            if delta > 1 && delta <= 3 && !packet.captureResumed {
+                ringBuffer.concealPacketLoss(frames: Int(delta - 1) * 120)
+            }
         } else {
             acceptedSequences = 1
         }
