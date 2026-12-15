@@ -101,13 +101,28 @@ public:
         if (algorithm_) BCryptCloseAlgorithmProvider(algorithm_, 0);
     }
 
-    bool setSessionKey(LanTag& keyMaterial) {
-        if (!algorithm_) return false;
+    BCRYPT_KEY_HANDLE createSessionKey(LanTag& keyMaterial) const {
+        if (!algorithm_) return nullptr;
         BCRYPT_KEY_HANDLE next = nullptr;
         if (BCryptGenerateSymmetricKey(algorithm_, &next, nullptr, 0, keyMaterial.data(),
-                                       static_cast<ULONG>(keyMaterial.size()), 0) != 0) return false;
-        if (key_) BCryptDestroyKey(key_);
+                                       static_cast<ULONG>(keyMaterial.size()), 0) != 0) return nullptr;
+        return next;
+    }
+
+    BCRYPT_KEY_HANDLE swapSessionKey(BCRYPT_KEY_HANDLE next) {
+        BCRYPT_KEY_HANDLE previous = key_;
         key_ = next;
+        return previous;
+    }
+
+    static void destroySessionKey(BCRYPT_KEY_HANDLE handle) {
+        if (handle) BCryptDestroyKey(handle);
+    }
+
+    bool setSessionKey(LanTag& keyMaterial) {
+        BCRYPT_KEY_HANDLE next = createSessionKey(keyMaterial);
+        if (!next) return false;
+        destroySessionKey(swapSessionKey(next));
         return true;
     }
 

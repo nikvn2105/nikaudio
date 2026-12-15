@@ -19,7 +19,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <deque>
+#include <array>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -344,6 +344,8 @@ public:
         if (udpSock_ != INVALID_SOCKET) {
             const DWORD timeout = 15;
             setsockopt(udpSock_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+            const int sendBuf = 262144;
+            setsockopt(udpSock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sendBuf), sizeof(sendBuf));
         }
         discoverySock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (discoverySock_ != INVALID_SOCKET) {
@@ -410,15 +412,18 @@ public:
             std::lock_guard<std::mutex> lock(queueMutex_);
             if (!enabled_) return;
             if (captureResumed) clearAudioQueue();
-            if (audioQueue_.size() == maxQueuedAudio) {
-                audioQueue_.pop_front();
-                audioQueue_.front().captureResumed = true;
+            if (queueCount_ == maxQueuedAudio) {
+                queueHead_ = (queueHead_ + 1) % maxQueuedAudio;
+                --queueCount_;
+                audioQueue_[queueHead_].captureResumed = true;
             }
-            auto& packet = audioQueue_.emplace_back();
+            const size_t tail = (queueHead_ + queueCount_) % maxQueuedAudio;
+            auto& packet = audioQueue_[tail];
             std::copy_n(pcmStereo, packet.pcm.size(), packet.pcm.begin());
             packet.queuedAt = Clock::now();
             packet.captureResumed = captureResumed;
             packet.generation = audioGeneration_;
+            ++queueCount_;
         }
         queueReady_.notify_one();
     }
@@ -451,8 +456,8 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
-    static constexpr size_t maxQueuedAudio = 8;
-    static constexpr auto maxAudioAge = std::chrono::milliseconds(20);
+    static constexpr size_t maxQueuedAudio = 24;
+    static constexpr auto maxAudioAge = std::chrono::milliseconds(60);
 
     struct QueuedAudio {
         std::array<int16_t, PACKET_FRAMES * 2> pcm;
@@ -463,7 +468,8 @@ private:
 
     // Called with queueMutex_ held. Invalidate a packet the sender dequeued before the reset.
     void clearAudioQueue() {
-        audioQueue_.clear();
+        queueHead_ = 0;
+        queueCount_ = 0;
         ++audioGeneration_;
     }
 
@@ -604,21 +610,32 @@ private:
 
             char ip[INET_ADDRSTRLEN]{};
             if (!inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip))) continue;
-            std::lock_guard<std::mutex> lock(mu_);
-            if (generation != pairingGeneration_) return;
             LanNonce sessionNonce{};
             std::memcpy(sessionNonce.data(), buf + sizeof(replyHeader), sessionNonce.size());
             LanTag keyMaterial{};
             if (!auth_.sign(key, sessionNonce.data(), sessionNonce.size(), keyMaterial)) return;
-            const bool cipherReady = cipher_.setSessionKey(keyMaterial);
+            BCRYPT_KEY_HANDLE nextKey = cipher_.createSessionKey(keyMaterial);
             SecureZeroMemory(keyMaterial.data(), keyMaterial.size());
-            if (!cipherReady) return;
-            if (currentLanIP_ != ip) std::cout << "\n[LAN] Ghep doi thanh cong: " << ip << "\n";
-            currentLanIP_ = ip;
-            lanAddr_ = from;
-            lanNonce_ = sessionNonce;
-            lanConfirmed_ = Clock::now();
-            hasLanTarget_ = true;
+            if (!nextKey) return;
+
+            BCRYPT_KEY_HANDLE oldKey = nullptr;
+            bool ipChanged = false;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (generation != pairingGeneration_) {
+                    LanCipher::destroySessionKey(nextKey);
+                    return;
+                }
+                oldKey = cipher_.swapSessionKey(nextKey);
+                ipChanged = (currentLanIP_ != ip);
+                currentLanIP_ = ip;
+                lanAddr_ = from;
+                lanNonce_ = sessionNonce;
+                lanConfirmed_ = Clock::now();
+                hasLanTarget_ = true;
+            }
+            LanCipher::destroySessionKey(oldKey);
+            if (ipChanged) std::cout << "\n[LAN] Ghep doi thanh cong: " << ip << "\n";
             break;
         }
     }
@@ -638,11 +655,20 @@ private:
             if (needUSB && running_) {
                 SOCKET s = openUSBTunnelToPhone(TARGET_PORT);
                 if (s != INVALID_SOCKET) {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    usbSock_ = s;
-                    usbOverlapUntil_ = Clock::now() + std::chrono::milliseconds(250);
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        usbSock_ = s;
+                        usbOverlapUntil_ = Clock::now() + std::chrono::milliseconds(250);
+                    }
                     std::cout << "\n[USB] Da ket noi iPhone qua cap Lightning!\n";
                 }
+            }
+
+            const auto logNow = Clock::now();
+            if (std::chrono::duration_cast<std::chrono::seconds>(logNow - lastStatusLog_).count() >= 2) {
+                std::cout << "\rTrang thai: " << statusText()
+                          << " | Goi da gui: " << sequence() << "        " << std::flush;
+                lastStatusLog_ = logNow;
             }
 
             for (int i = 0; i < 10 && running_; ++i) {
@@ -652,29 +678,33 @@ private:
     }
 
     void senderLoop() {
+        DWORD senderTaskIndex = 0;
+        HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &senderTaskIndex);
         bool droppedAudio = false;
         while (true) {
             QueuedAudio packet{};
-            bool hasAudio;
+            bool hasAudio = false;
             {
                 std::unique_lock<std::mutex> lock(queueMutex_);
                 queueReady_.wait_for(lock, std::chrono::milliseconds(80), [this] {
-                    return !running_ || !audioQueue_.empty();
+                    return !running_ || queueCount_ > 0;
                 });
-                if (!running_) return;
+                if (!running_) break;
                 const auto now = Clock::now();
-                while (!audioQueue_.empty() && now - audioQueue_.front().queuedAt >= maxAudioAge) {
+                while (queueCount_ > 0 && now - audioQueue_[queueHead_].queuedAt >= maxAudioAge) {
                     droppedAudio = true;
-                    audioQueue_.pop_front();
+                    queueHead_ = (queueHead_ + 1) % maxQueuedAudio;
+                    --queueCount_;
                 }
-                hasAudio = !audioQueue_.empty();
+                hasAudio = queueCount_ > 0;
                 if (hasAudio) {
-                    packet = audioQueue_.front();
-                    audioQueue_.pop_front();
+                    packet = audioQueue_[queueHead_];
+                    queueHead_ = (queueHead_ + 1) % maxQueuedAudio;
+                    --queueCount_;
                 }
             }
             std::lock_guard<std::mutex> lock(mu_);
-            if (!running_) return;
+            if (!running_) break;
             const auto now = Clock::now();
             if (hasAudio && now - packet.queuedAt < maxAudioAge) {
                 if (enabled_ && packet.generation == audioGeneration_) {
@@ -686,13 +716,16 @@ private:
                 if (now - lastSent_ >= std::chrono::milliseconds(250)) sendPacket(nullptr, 0);
             }
         }
+        if (mmcssHandle) AvRevertMmThreadCharacteristics(mmcssHandle);
     }
 
     std::atomic<bool> running_{true};
     std::mutex mu_;
     std::mutex queueMutex_;
     std::condition_variable queueReady_;
-    std::deque<QueuedAudio> audioQueue_;
+    std::array<QueuedAudio, maxQueuedAudio> audioQueue_{};
+    size_t queueHead_{0};
+    size_t queueCount_{0};
     std::atomic<uint64_t> audioGeneration_{0};
     SOCKET usbSock_{INVALID_SOCKET};
     SOCKET udpSock_{INVALID_SOCKET};
@@ -711,7 +744,7 @@ private:
     LanNonce lanNonce_{};
     Clock::time_point lanConfirmed_{};
     Clock::time_point usbOverlapUntil_{};
-    Clock::time_point lastSent_{}, lastAudioSent_{};
+    Clock::time_point lastSent_{}, lastAudioSent_{}, lastStatusLog_{};
     std::string manualLanIP_;
     std::string currentLanIP_;
     std::thread monitorThread_;
@@ -783,7 +816,7 @@ int main(int argc, char* argv[]) {
     enumerator->RegisterEndpointNotificationCallback(&notifier);
 
     DWORD taskIndex = 0;
-    AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+    HANDLE captureMmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
 
     SetProcessDPIAware();
     {
@@ -792,8 +825,6 @@ int main(int argc, char* argv[]) {
         Tray tray([&] { return transport.windowStatus(); },
                   [&](const PairingKey& key) { return transport.pair(key); },
                   [&] { return transport.forgetPairing(); }, readUSBPairingKey, files);
-        auto lastLog = std::chrono::steady_clock::now();
-
         while (!tray.quitting) {
             transport.setEnabled(tray.enabled);
             if (!tray.enabled) {
@@ -862,7 +893,7 @@ int main(int argc, char* argv[]) {
             std::cout << "\n[WASAPI] Bat am thanh he thong: " << inRate << " Hz, "
                       << inChannels << " kenh, " << (isFloat ? "Float" : "PCM") << mixFmt->wBitsPerSample << "\n";
 
-            REFERENCE_TIME hnsDuration = 200000;
+            REFERENCE_TIME hnsDuration = 400000;
             hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
                                          hnsDuration, 0, mixFmt, nullptr);
             if (FAILED(hr) || FAILED(audioClient->GetService(__uuidof(IAudioCaptureClient), (void**)&captureClient))) {
@@ -880,7 +911,11 @@ int main(int argc, char* argv[]) {
             }
 
             std::vector<int16_t> outQueue;
-            outQueue.reserve(PACKET_FRAMES * 8);
+            outQueue.reserve(PACKET_FRAMES * 16);
+            std::vector<float> stereoIn;
+            stereoIn.reserve(4096 * 2);
+            std::vector<uint8_t> surroundIn;
+            if (inChannels > 2) surroundIn.reserve(4096);
 
             double resampleStep = static_cast<double>(inRate) / static_cast<double>(OUT_SAMPLE_RATE);
             double resamplePos = 0.0;
@@ -934,9 +969,13 @@ int main(int argc, char* argv[]) {
                             lastCapture = capturedAt;
                         }
 
-                        std::vector<float> stereoIn(framesAvailable * 2, 0.0f);
-                        std::vector<uint8_t> surroundIn(inChannels > 2 ? framesAvailable : 0, 0);
-                        if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data != nullptr) {
+                        stereoIn.resize(static_cast<size_t>(framesAvailable) * 2);
+                        if (inChannels > 2) surroundIn.assign(framesAvailable, 0);
+                        if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || data == nullptr) {
+                            std::fill(stereoIn.begin(), stereoIn.end(), 0.0f);
+                        } else if (inChannels == 2 && isFloat) {
+                            std::memcpy(stereoIn.data(), data, static_cast<size_t>(framesAvailable) * 2 * sizeof(float));
+                        } else {
                             for (UINT32 i = 0; i < framesAvailable; ++i) {
                                 float left = 0.0f;
                                 float right = 0.0f;
@@ -1014,12 +1053,6 @@ int main(int argc, char* argv[]) {
                     if (needReinit) break;
                 }
 
-                auto now = std::chrono::steady_clock::now();
-                if (std::chrono::duration_cast<std::chrono::seconds>(now - lastLog).count() >= 2) {
-                    std::cout << "\rTrang thai: " << transport.statusText()
-                              << " | Goi da gui: " << transport.sequence() << "        " << std::flush;
-                    lastLog = now;
-                }
             }
 
             transport.discardQueuedAudio();
@@ -1029,6 +1062,7 @@ int main(int argc, char* argv[]) {
 
     }
 
+    if (captureMmcss) AvRevertMmThreadCharacteristics(captureMmcss);
     enumerator->UnregisterEndpointNotificationCallback(&notifier);
     enumerator->Release();
     CoUninitialize();

@@ -8,41 +8,50 @@ struct LANSession {
     let key: SymmetricKey
     var lastAudioSeq: UInt32?
     var lastHeartbeatSeq: UInt32?
-    var recentAudio: UInt8 = 0
+    var recentAudio: UInt32 = 0
 
     func decrypt(_ packet: Data, prefixSize: Int, payloadLength: Int, flags: UInt16) -> Data? {
-        var iv = Data(count: 12)
-        iv.replaceSubrange(0..<4, with: packet.dropFirst(4).prefix(4))
-        // Audio flags stay in the authenticated header; only heartbeat uses the other IV domain.
-        iv[4] = flags == 1 ? 1 : 0
-        do {
-            let gcmNonce = try AES.GCM.Nonce(data: iv)
-            let box = try AES.GCM.SealedBox(nonce: gcmNonce,
-                                            ciphertext: packet.dropFirst(prefixSize).prefix(payloadLength),
-                                            tag: packet.suffix(16))
-            return try AES.GCM.open(box, using: key, authenticating: packet.prefix(prefixSize))
-        } catch {
-            return nil
+        guard packet.count >= prefixSize + payloadLength + 16 else { return nil }
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 12) { iv in
+            guard let ivBase = iv.baseAddress else { return nil }
+            ivBase.initialize(repeating: 0, count: 12)
+            let start = packet.startIndex
+            ivBase[0] = packet[start + 4]
+            ivBase[1] = packet[start + 5]
+            ivBase[2] = packet[start + 6]
+            ivBase[3] = packet[start + 7]
+            // Audio flags stay in the authenticated header; only heartbeat uses the other IV domain.
+            ivBase[4] = flags == 1 ? 1 : 0
+            do {
+                let gcmNonce = try AES.GCM.Nonce(data: UnsafeRawBufferPointer(iv))
+                let box = try AES.GCM.SealedBox(nonce: gcmNonce,
+                                                ciphertext: packet.dropFirst(prefixSize).prefix(payloadLength),
+                                                tag: packet.suffix(16))
+                return try AES.GCM.open(box, using: key, authenticating: packet.prefix(prefixSize))
+            } catch {
+                return nil
+            }
         }
     }
 
-    mutating func accept(seq: UInt32, heartbeat: Bool) -> Bool {
+    mutating func accept(seq: UInt32, heartbeat: Bool, maxAhead: Int32 = AudioPacketReorder.maxAhead) -> Bool {
         if heartbeat {
             if let last = lastHeartbeatSeq, Int32(bitPattern: seq &- last) <= 0 { return false }
             lastHeartbeatSeq = seq
             return true
         }
+        let clampedWindow = min(max(maxAhead, 0), 31)
         if let last = lastAudioSeq {
             let delta = Int32(bitPattern: seq &- last)
             if delta <= 0 {
                 // Accept a missing audio packet once, within the playback reorder window.
-                guard delta >= -AudioPacketReorder.maxAhead else { return false }
-                let bit: UInt8 = 1 << -delta
+                guard delta >= -clampedWindow else { return false }
+                let bit: UInt32 = 1 << UInt32(-delta)
                 guard recentAudio & bit == 0 else { return false }
                 recentAudio |= bit
                 return true
             }
-            recentAudio <<= min(delta, 8)
+            recentAudio = delta >= 32 ? 0 : (recentAudio << UInt32(delta))
         }
         lastAudioSeq = seq
         recentAudio |= 1
